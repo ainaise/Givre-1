@@ -14,7 +14,7 @@ CKPT_DIR = LAB / "checkpoints"
 
 
 @torch.no_grad()
-def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, device, use_bf16):
+def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, rep_penalty, device, use_bf16):
     eos_id = tok.token_to_id("<|eos|>")
     prompt_ids = tok.encode(prompt).ids
     if not prompt_ids:
@@ -32,7 +32,16 @@ def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, devi
         idx_cond = idx[:, -model.block_size:]
         with amp:
             logits, _ = model(idx_cond)
-        logits = logits[:, -1, :] / max(temperature, 1e-5)
+        logits = logits[:, -1, :].float()
+
+        if rep_penalty != 1.0:
+            seen = torch.tensor(list(set(all_ids[-64:])), device=device, dtype=torch.long)
+            seen_logits = logits[0, seen]
+            logits[0, seen] = torch.where(
+                seen_logits > 0, seen_logits / rep_penalty, seen_logits * rep_penalty
+            )
+
+        logits = logits / max(temperature, 1e-5)
         if top_k is not None and top_k > 0:
             v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
             logits[logits < v[:, [-1]]] = -float("inf")
@@ -57,11 +66,12 @@ def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, devi
 
 def main():
     parser = argparse.ArgumentParser(description="Interactive prompt tester for Givre-1")
-    parser.add_argument("--mode", choices=CONFIGS.keys(), default="36m")
+    parser.add_argument("--mode", choices=CONFIGS.keys(), default="124m")
     parser.add_argument("--ckpt", type=str, default=None, help="Optional explicit checkpoint path")
-    parser.add_argument("--max-tokens", type=int, default=120)
+    parser.add_argument("--max-tokens", type=int, default=160)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument("--rep-penalty", type=float, default=1.15, help="1.0 disables penalty")
     args = parser.parse_args()
 
     if args.ckpt:
@@ -80,7 +90,8 @@ def main():
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
 
     cfg = ckpt.get("cfg", CONFIGS[args.mode])
-    tok_path = LAB / f"givre_tok_{cfg['vocab_size']}.json"
+    tok_name = ckpt.get("tokenizer", f"givre_tok_{cfg['vocab_size']}.json")
+    tok_path = LAB / tok_name
     if not tok_path.exists():
         print(f"Tokenizer not found: {tok_path}")
         return
@@ -91,22 +102,29 @@ def main():
     model.eval()
 
     val_info = f", val={ckpt['val_loss']:.3f}" if "val_loss" in ckpt else ""
-    print(f"Loaded {ckpt_path.name} (step {ckpt.get('step', '?')}{val_info}) | {device} | bf16={use_bf16}")
-    print("Note: Givre-1 is a base story-completion model (not instruction-tuned yet).")
-    print("Try story openings like: Once upon a time, a little robot")
+    dom_info = ""
+    if "val_domains" in ckpt:
+        vd = ckpt["val_domains"]
+        dom_info = f" [en={vd['en']:.3f}, fr={vd['fr']:.3f}, py={vd['py']:.3f}]"
+
+    print(f"Loaded {ckpt_path.name} (step {ckpt.get('step', '?')}{val_info}{dom_info})")
+    print(f"Tokenizer: {tok_name} | Device: {device} | bf16={use_bf16} | rep_penalty={args.rep_penalty}")
+    print("Note: Givre-1 is a base completion model (not instruction-tuned yet).")
     print("Type 'quit' to exit.")
 
     while True:
         try:
-            prompt = input("\nPrompt > ").strip()
+            prompt = input("\nPrompt > ")
         except (KeyboardInterrupt, EOFError):
             print("\nExiting.")
             break
-        if not prompt:
+        if not prompt.strip():
             continue
-        if prompt.lower() in ("quit", "exit"):
+        if prompt.strip().lower() in ("quit", "exit"):
             break
-        stream_generate(model, tok, prompt, args.max_tokens, args.temperature, args.top_k, device, use_bf16)
+        stream_generate(
+            model, tok, prompt, args.max_tokens, args.temperature, args.top_k, args.rep_penalty, device, use_bf16
+        )
 
 
 if __name__ == "__main__":
