@@ -1,0 +1,9 @@
+.venv/
+private_lab/
+__pycache__/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.jsonl
+.env
