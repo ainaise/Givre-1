@@ -14,20 +14,38 @@ LAB = ROOT / "private_lab"
 CKPT_DIR = LAB / "checkpoints"
 
 
+def longest_suffix_prefix(text, target):
+    max_k = min(len(text), len(target) - 1)
+    for k in range(max_k, 0, -1):
+        if target.startswith(text[-k:]):
+            return k
+    return 0
+
+
 @torch.no_grad()
-def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, rep_penalty, device, use_bf16):
+def stream_generate(
+    model, tok, prompt, max_new_tokens, temperature, top_k, rep_penalty,
+    device, use_bf16, is_chat=False, stop_marker="### User:",
+):
     eos_id = tok.token_to_id("<|eos|>")
     prompt_ids = tok.encode(prompt).ids
     if not prompt_ids:
         return
 
     all_ids = list(prompt_ids)
+    gen_ids = []
     idx = torch.tensor([all_ids], dtype=torch.long, device=device)
     amp = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext()
 
-    prev_text = tok.decode(prompt_ids)
+    if is_chat:
+        prev_text = ""
+        print("Givre-1 > ", end="", flush=True)
+    else:
+        prev_text = tok.decode(prompt_ids)
+        print(f"Givre-1 > {prev_text}", end="", flush=True)
+
     full_text = prev_text
-    print(f"Givre-1 > {prev_text}", end="", flush=True)
+    stopped = False
 
     for _ in range(max_new_tokens):
         idx_cond = idx[:, -model.block_size:]
@@ -55,39 +73,71 @@ def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, rep_
             break
 
         all_ids.append(next_id)
+        gen_ids.append(next_id)
         idx = torch.cat((idx, next_tok), dim=1)
-        full_text = tok.decode(all_ids)
-        if not full_text.endswith("\ufffd") and len(full_text) >= len(prev_text):
+        full_text = tok.decode(gen_ids) if is_chat else tok.decode(all_ids)
+
+        if full_text.endswith("\ufffd"):
+            continue
+
+        if is_chat and stop_marker:
+            stop_pos = full_text.find(stop_marker)
+            if stop_pos != -1:
+                if stop_pos > len(prev_text):
+                    print(full_text[len(prev_text):stop_pos], end="", flush=True)
+                prev_text = full_text[:stop_pos]
+                stopped = True
+                break
+            hold = longest_suffix_prefix(full_text, stop_marker)
+            safe_end = len(full_text) - hold
+            if safe_end > len(prev_text):
+                print(full_text[len(prev_text):safe_end], end="", flush=True)
+                prev_text = full_text[:safe_end]
+        elif len(full_text) >= len(prev_text):
             print(full_text[len(prev_text):], end="", flush=True)
             prev_text = full_text
 
-    if len(full_text) > len(prev_text):
-        print(full_text[len(prev_text):], end="", flush=True)
+    if not stopped and len(full_text) > len(prev_text):
+        tail_source = full_text.split(stop_marker, 1)[0] if (is_chat and stop_marker) else full_text
+        if len(tail_source) > len(prev_text):
+            print(tail_source[len(prev_text):], end="", flush=True)
     print()
 
 
+def resolve_checkpoint(mode, explicit_ckpt):
+    if explicit_ckpt:
+        return Path(explicit_ckpt)
+    if mode == "sft":
+        candidates = [
+            CKPT_DIR / "givre_sft_moe_e4k2_best.pt",
+            CKPT_DIR / "givre_sft_moe_e4k2.pt",
+            CKPT_DIR / "givre_sft_124m_ctrl_best.pt",
+            CKPT_DIR / "givre_sft_124m_best.pt",
+        ]
+        for p in candidates:
+            if p.exists():
+                return p
+        return candidates[0]
+    if mode == "moe":
+        best_path = CKPT_DIR / "givre_moe_e4k2_best.pt"
+        return best_path if best_path.exists() else CKPT_DIR / "givre_moe_e4k2.pt"
+    best_path = CKPT_DIR / f"givre_{mode}_best.pt"
+    return best_path if best_path.exists() else CKPT_DIR / f"givre_{mode}.pt"
+
+
 def main():
-    mode_choices = list(CONFIGS.keys()) + ["moe"]
-    parser = argparse.ArgumentParser(description="Interactive prompt tester for Givre-1 (dense & MoE)")
-    parser.add_argument("--mode", choices=mode_choices, default="moe")
+    mode_choices = list(CONFIGS.keys()) + ["124m_ctrl", "moe", "sft"]
+    parser = argparse.ArgumentParser(description="Interactive tester for Givre-1 (base & SFT chat)")
+    parser.add_argument("--mode", choices=mode_choices, default="sft")
     parser.add_argument("--ckpt", type=str, default=None, help="Optional explicit checkpoint path")
-    parser.add_argument("--max-tokens", type=int, default=160)
-    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--max-tokens", type=int, default=200)
+    parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-k", type=int, default=40)
-    parser.add_argument("--rep-penalty", type=float, default=1.15, help="1.0 disables penalty")
+    parser.add_argument("--rep-penalty", type=float, default=1.1, help="1.0 disables penalty")
+    parser.add_argument("--raw", action="store_true", help="Disable chat template even on SFT checkpoints")
     args = parser.parse_args()
 
-    if args.ckpt:
-        ckpt_path = Path(args.ckpt)
-    elif args.mode == "moe":
-        best_path = CKPT_DIR / "givre_moe_e4k2_best.pt"
-        last_path = CKPT_DIR / "givre_moe_e4k2.pt"
-        ckpt_path = best_path if best_path.exists() else last_path
-    else:
-        best_path = CKPT_DIR / f"givre_{args.mode}_best.pt"
-        last_path = CKPT_DIR / f"givre_{args.mode}.pt"
-        ckpt_path = best_path if best_path.exists() else last_path
-
+    ckpt_path = resolve_checkpoint(args.mode, args.ckpt)
     if not ckpt_path.exists():
         print(f"Checkpoint not found: {ckpt_path}")
         return
@@ -96,7 +146,8 @@ def main():
     use_bf16 = (device == "cuda" and torch.cuda.is_bf16_supported())
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
 
-    cfg = ckpt.get("cfg", CONFIGS["124m" if args.mode == "moe" else args.mode])
+    fallback_cfg = "124m" if args.mode in ("sft", "moe", "124m_ctrl") else args.mode
+    cfg = ckpt.get("cfg", CONFIGS[fallback_cfg])
     tok_name = ckpt.get("tokenizer", f"givre_tok_{cfg['vocab_size']}.json")
     tok_path = LAB / tok_name
     if not tok_path.exists():
@@ -114,20 +165,25 @@ def main():
     model.load_state_dict(ckpt["model"])
     model.eval()
 
+    is_chat = ("chat_template" in ckpt) and (not args.raw)
+    user_tag = ckpt.get("sft_user_tag", "### User:\n")
+    asst_tag = ckpt.get("sft_asst_tag", "\n### Assistant:\n")
+    stop_marker = user_tag.strip()
+
     val_info = f", val={ckpt['val_loss']:.3f}" if "val_loss" in ckpt else ""
     dom_info = ""
-    if "val_domains" in ckpt:
-        vd = ckpt["val_domains"]
-        dom_info = f" [en={vd['en']:.3f}, fr={vd['fr']:.3f}, py={vd['py']:.3f}]"
+    if "val_domains" in ckpt and ckpt["val_domains"]:
+        dom_str = ", ".join(f"{k}={v:.3f}" for k, v in sorted(ckpt["val_domains"].items()))
+        dom_info = f" [{dom_str}]"
 
-    print(f"Loaded {ckpt_path.name} ({arch}, step {ckpt.get('step', '?')}{val_info}{dom_info})")
-    print(f"Tokenizer: {tok_name} | Device: {device} | bf16={use_bf16} | rep_penalty={args.rep_penalty}")
-    print("Note: Givre-1 is a base completion model (not instruction-tuned yet).")
+    kind = "SFT Chat" if is_chat else "Base Completion"
+    print(f"Loaded {ckpt_path.name} ({arch}, {kind}, step {ckpt.get('step', '?')}{val_info}{dom_info})")
+    print(f"Tokenizer: {tok_name} | Device: {device} | temp={args.temperature} | rep_penalty={args.rep_penalty}")
     print("Type 'quit' to exit.")
 
     while True:
         try:
-            prompt = input("\nPrompt > ")
+            prompt = input("\nYou > " if is_chat else "\nPrompt > ")
         except (KeyboardInterrupt, EOFError):
             print("\nExiting.")
             break
@@ -135,8 +191,10 @@ def main():
             continue
         if prompt.strip().lower() in ("quit", "exit"):
             break
+        formatted = f"{user_tag}{prompt.strip()}{asst_tag}" if is_chat else prompt
         stream_generate(
-            model, tok, prompt, args.max_tokens, args.temperature, args.top_k, args.rep_penalty, device, use_bf16
+            model, tok, formatted, args.max_tokens, args.temperature, args.top_k,
+            args.rep_penalty, device, use_bf16, is_chat=is_chat, stop_marker=stop_marker,
         )
 
 
