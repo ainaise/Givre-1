@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from tokenizers import Tokenizer
 
 from train_givre import CONFIGS, GivreLLM
+from train_givre_moe import GivreMoE
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / "private_lab"
@@ -31,7 +32,8 @@ def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, rep_
     for _ in range(max_new_tokens):
         idx_cond = idx[:, -model.block_size:]
         with amp:
-            logits, _ = model(idx_cond)
+            out = model(idx_cond)
+            logits = out[0] if isinstance(out, tuple) else out
         logits = logits[:, -1, :].float()
 
         if rep_penalty != 1.0:
@@ -65,8 +67,9 @@ def stream_generate(model, tok, prompt, max_new_tokens, temperature, top_k, rep_
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Interactive prompt tester for Givre-1")
-    parser.add_argument("--mode", choices=CONFIGS.keys(), default="124m")
+    mode_choices = list(CONFIGS.keys()) + ["moe"]
+    parser = argparse.ArgumentParser(description="Interactive prompt tester for Givre-1 (dense & MoE)")
+    parser.add_argument("--mode", choices=mode_choices, default="moe")
     parser.add_argument("--ckpt", type=str, default=None, help="Optional explicit checkpoint path")
     parser.add_argument("--max-tokens", type=int, default=160)
     parser.add_argument("--temperature", type=float, default=0.8)
@@ -76,6 +79,10 @@ def main():
 
     if args.ckpt:
         ckpt_path = Path(args.ckpt)
+    elif args.mode == "moe":
+        best_path = CKPT_DIR / "givre_moe_e4k2_best.pt"
+        last_path = CKPT_DIR / "givre_moe_e4k2.pt"
+        ckpt_path = best_path if best_path.exists() else last_path
     else:
         best_path = CKPT_DIR / f"givre_{args.mode}_best.pt"
         last_path = CKPT_DIR / f"givre_{args.mode}.pt"
@@ -89,7 +96,7 @@ def main():
     use_bf16 = (device == "cuda" and torch.cuda.is_bf16_supported())
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
 
-    cfg = ckpt.get("cfg", CONFIGS[args.mode])
+    cfg = ckpt.get("cfg", CONFIGS["124m" if args.mode == "moe" else args.mode])
     tok_name = ckpt.get("tokenizer", f"givre_tok_{cfg['vocab_size']}.json")
     tok_path = LAB / tok_name
     if not tok_path.exists():
@@ -97,7 +104,13 @@ def main():
         return
 
     tok = Tokenizer.from_file(str(tok_path))
-    model = GivreLLM(cfg).to(device)
+    if "num_experts" in ckpt:
+        model = GivreMoE(cfg, num_experts=ckpt["num_experts"], top_k=ckpt["top_k"]).to(device)
+        arch = f"MoE E={ckpt['num_experts']} K={ckpt['top_k']}"
+    else:
+        model = GivreLLM(cfg).to(device)
+        arch = "Dense"
+
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -107,7 +120,7 @@ def main():
         vd = ckpt["val_domains"]
         dom_info = f" [en={vd['en']:.3f}, fr={vd['fr']:.3f}, py={vd['py']:.3f}]"
 
-    print(f"Loaded {ckpt_path.name} (step {ckpt.get('step', '?')}{val_info}{dom_info})")
+    print(f"Loaded {ckpt_path.name} ({arch}, step {ckpt.get('step', '?')}{val_info}{dom_info})")
     print(f"Tokenizer: {tok_name} | Device: {device} | bf16={use_bf16} | rep_penalty={args.rep_penalty}")
     print("Note: Givre-1 is a base completion model (not instruction-tuned yet).")
     print("Type 'quit' to exit.")

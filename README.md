@@ -6,27 +6,41 @@ Bilingual (EN/FR) decoder-only Transformer trained from scratch on a local works
 - RMSNorm, RoPE, SwiGLU, tied embeddings, causal `scaled_dot_product_attention`
 - Byte-Level BPE tokenizer (`tokenizers < 1.0`, vocab `32,000`)
   - TinyStories runs (`tiny`, `36m`): single-domain English tokenizer
-  - `124m` base run: bilingual EN/FR/Python tokenizer trained on balanced domain samples
+  - `124m` & `moe` runs: bilingual EN/FR/Python tokenizer trained on balanced domain samples
+- Stage 4 sparse upcycling (`Givre-1-MoE`): duplicates each dense `124m` SwiGLU FFN into `4` experts with `top-2` routing, renormalized gate weights (exact step-0 equivalence check: `max_logit_diff = 1.34e-05`), and Switch-style load-balancing auxiliary loss (`aux_weight = 0.01`)
 
 ## Measured Results (RX 9070 XT 16 GB)
 
-| Run | Params | Data | Best Step | Best Val Loss | Perplexity | Avg Speed | Notes |
+| Run | Params (Active) | Data | Best Step | Best Val Loss | Perplexity | Avg Speed | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `tiny` | ~1.38M | 20k TinyStories | 600 | 3.657 | 38.76 | 26,068 tok/s | Pipeline sanity check |
 | `36m` (v0.1) | 35.66M | 20k TinyStories (~4.1M train tok) | 1500 | 2.038 | 7.67 | 123,791 tok/s | Stopped at step 3000 (overfitting: val rose to 2.566) |
 | `36m` (v0.2) | 35.66M | 500k TinyStories (98.8M train tok) | 5000 | 1.648 | 5.20 | 125,182 tok/s | ~0.83 epochs, no overfitting |
-| `124m` (v0.3) | 123.69M | 700.5M EN/FR/Python shard (655.4M seen) | 20000 | 3.076 | 21.68 | 49,124 tok/s | 20k steps (`bs=4`, `accum=8`, `seq=1024`), ~0.94 epochs, no overfitting |
+| `124m` (v0.3) | 123.69M | 700.5M EN/FR/Python shard (655.4M seen) | 20000 | 3.076 | 21.68 | 49,124 tok/s | 20k steps (`bs=4`, `accum=8`, `seq=1024`), ~0.94 epochs |
+| `moe` `e4k2` (v0.4) | 321.91M (189.79M) | Upcycled from `124m` + 164M tok (~1.17 total epochs) | 5000 | 3.029 | 20.68 | 22,832 tok/s | `E=4, K=2`, `aux=1.019`, `10.95 GiB` peak VRAM |
 
-### Givre-1-124M Domain Breakdown (Step 20,000)
+### Domain Breakdown: Dense `124m` (Step 20,000) vs. Upcycled `MoE e4k2` (Step 5,000)
 
-| Domain | Dataset | Mix | Train Shard | Val Loss | Perplexity |
+| Domain | Dataset | Mix | `124m` Val (ppl) | `MoE e4k2` Val (ppl) | Delta |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| English | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | 45% | 315.1M tok | 3.503 | 33.22 |
-| French | `HuggingFaceFW/fineweb-2` (`fra_Latn`) | 35% | 245.1M tok | 3.233 | 25.36 |
-| Python | `codeparrot/codeparrot-clean` | 20% | 140.2M tok | 1.841 | 6.30 |
-| **Overall (weighted)** | — | **100%** | **700.5M tok** | **3.076** | **21.68** |
+| English | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | 45% | 3.503 (33.22) | 3.453 (31.61) | `-0.050` |
+| French | `HuggingFaceFW/fineweb-2` (`fra_Latn`) | 35% | 3.233 (25.36) | 3.185 (24.17) | `-0.048` |
+| Python | `codeparrot/codeparrot-clean` | 20% | 1.841 (6.30) | 1.802 (6.06) | `-0.039` |
+| **Overall (weighted)** | — | **100%** | **3.076 (21.68)** | **3.029 (20.68)** | **`-0.047`** |
 
-*(The first 6,000 accepted documents per domain were reserved strictly for validation, yielding ~1.5M unseen validation tokens per domain that were never used in tokenizer or model training.)*
+*(The first 6,000 accepted documents per domain were reserved strictly for validation, yielding ~1.5M unseen validation tokens per domain that were never used in tokenizer or model training. Because the MoE run added 164M tokens on top of `124m`, a dense continuation control has not yet been run to separate extra-compute gains from MoE capacity gains.)*
+
+### MoE Routing Observations (`E=4, K=2`)
+- **No router collapse:** auxiliary load-balancing loss stayed at `1.019` (ideal floor = `1.0`).
+- **Dip-and-recovery:** validation loss briefly rose from `3.076` (step 0) to `3.119` (step 750) while the new router adapted, passed the dense baseline at step 2,500 (`3.075`), and improved on every eval through step 5,000 (`3.029`).
+- **Mild domain specialization:** max per-`(layer, expert)` EN/FR/PY routing gap moved from `12.77%` (random init at step 0) to `4.89%` (step 5,000). Top skewed slots:
+  - `L12 E2`: `gap=4.89%` (`en=27.7%`, `fr=24.9%`, `py=22.8%`)
+  - `L00 E1`: `gap=4.85%` (`en=15.7%`, `fr=14.3%`, `py=19.1%`)
+  - `L13 E2`: `gap=4.50%` (`en=21.7%`, `fr=25.2%`, `py=26.2%`)
+
+![Givre-1 MoE Loss Curve](results/loss_curve_moe_e4k2.png)
+
+![Givre-1 MoE Routing Heatmap](results/moe_routing_e4k2.png)
 
 ![Givre-1 124M Loss Curve](results/loss_curve_124m.png)
 
@@ -34,13 +48,15 @@ Bilingual (EN/FR) decoder-only Transformer trained from scratch on a local works
 
 ## Scripts (`src/`)
 - `prepare_data_124m.py` — streams and tokenizes leak-free EN/FR/Python `uint16` shards + balanced bilingual tokenizer
-- `train_givre.py` — core model definition (`RMSNorm`, `RoPE`, `SwiGLU`) and TinyStories training (`tiny` / `36m`)
+- `train_givre.py` — core dense model definition (`RMSNorm`, `RoPE`, `SwiGLU`) and TinyStories training (`tiny` / `36m`)
 - `train_givre_124m.py` — disk-streamed `np.memmap` trainer with per-domain eval, atomic checkpointing, and `--bench` mode
-- `chat_givre.py` — interactive completion tester (auto-loads checkpoint tokenizer, adds `--rep-penalty`)
-- `plot_metrics.py` / `plot_124m.py` — loss curve plotting utilities
+- `train_givre_moe.py` — sparse upcycling (`GivreMoE`), exact step-0 equivalence verification, load-balancing loss, and per-layer domain routing logger
+- `chat_givre.py` — interactive completion tester supporting dense & MoE checkpoints (auto-loads checkpoint tokenizer, adds `--rep-penalty`)
+- `plot_metrics.py` / `plot_124m.py` / `plot_moe.py` — loss curves and MoE routing heatmap generators
 
 ## Roadmap
 - `v0.1-milestone1` — `tiny` + `36m` 20k overfitting curve
 - `v0.2-36m-500k` — `36m` scaled to 500k TinyStories (`val=1.648`, `ppl=5.20`)
 - `v0.3-124m-base` — dense `123.69M` bilingual EN/FR + Python base model (`val=3.076`, `ppl=21.68`)
-- Next: **Stage 4** — sparse upcycling of `124m` into `Givre-1-MoE` and measuring expert specialization across EN, FR, and Python
+- `v0.4-moe-e4k2` — sparse-upcycled `321.91M` (`189.79M` active) MoE model (`val=3.029`, `ppl=20.68`) with routing heatmap
+- Next candidates: dense continuation ablation, fresh data streaming for longer pretraining, or bilingual instruction fine-tuning (SFT)
