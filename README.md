@@ -18,8 +18,9 @@ Bilingual (EN/FR) decoder-only Transformer trained from scratch on a local works
 | `36m` (v0.2) | 35.66M | 500k TinyStories (98.8M train tok) | 5000 | 1.648 | 5.20 | 125,182 tok/s | ~0.83 epochs, no overfitting |
 | `124m` (v0.3) | 123.69M | 700.5M EN/FR/Python shard (655.4M seen) | 20000 | 3.076 | 21.68 | 49,124 tok/s | 20k steps (`bs=4`, `accum=8`, `seq=1024`), ~0.94 epochs |
 | `moe` `e4k2` (v0.4) | 321.91M (189.79M) | Upcycled from `124m` + 164M tok (~1.17 total epochs) | 5000 | 3.029 | 20.68 | 22,832 tok/s | `E=4, K=2`, `aux=1.019`, `10.95 GiB` peak VRAM |
+| `124m_ctrl` (v0.5) | 123.69M (123.69M) | Continued from `124m` + 164M tok (~1.17 total epochs) | 5000 | 3.041 | 20.92 | 48,874 tok/s | Matched dense control (fresh AdamW, `lr=1e-4→1e-5`) |
 
-### Domain Breakdown: Dense `124m` (Step 20,000) vs. Upcycled `MoE e4k2` (Step 5,000)
+### Domain Breakdown: Dense `124m` Base vs. Upcycled `MoE e4k2`
 
 | Domain | Dataset | Mix | `124m` Val (ppl) | `MoE e4k2` Val (ppl) | Delta |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -28,11 +29,28 @@ Bilingual (EN/FR) decoder-only Transformer trained from scratch on a local works
 | Python | `codeparrot/codeparrot-clean` | 20% | 1.841 (6.30) | 1.802 (6.06) | `-0.039` |
 | **Overall (weighted)** | — | **100%** | **3.076 (21.68)** | **3.029 (20.68)** | **`-0.047`** |
 
-*(The first 6,000 accepted documents per domain were reserved strictly for validation, yielding ~1.5M unseen validation tokens per domain that were never used in tokenizer or model training. Because the MoE run added 164M tokens on top of `124m`, a dense continuation control has not yet been run to separate extra-compute gains from MoE capacity gains.)*
+*(The first 6,000 accepted documents per domain were reserved strictly for validation, yielding ~1.5M unseen validation tokens per domain that were never used in tokenizer or model training.)*
+
+### Dense vs. MoE Ablation (+164M Tokens, Matched Schedule)
+To separate extra-training gains from sparse MoE capacity, `train_givre_124m_ctrl.py` continued `givre_124m_best.pt` for `5,000` steps with the same fresh AdamW setup, cosine LR (`1e-4 → 1e-5`), data mix, and fixed validation seed (`1337`). *(Batches were freshly sampled rather than replayed token-for-token against the MoE run.)*
+
+| Metric (Step 5,000) | Step 0 Base | Dense `124m` Ctrl | `MoE e4k2` | Pure MoE (`MoE − Ctrl`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Overall Val (weighted)** | `3.0763` (`ppl 21.68`) | `3.0408` (`ppl 20.92`) | **`3.0293`** (`ppl 20.68`) | **`-0.0115`** |
+| **English (`45%`)** | `3.503` | `3.4675` | `3.4534` | **`-0.0141`** |
+| **French (`35%`)** | `3.233` | `3.1990` | `3.1853` | **`-0.0137`** |
+| **Python (`20%`)** | `1.841` | `1.8038` | `1.8019` | `-0.0019` |
+| **Avg Steady Speed** | — | **`48,874 tok/s`** | `22,832 tok/s` | Dense is **`2.14×` faster** |
+
+- **Gain breakdown:** Out of MoE's `-0.0470` drop below the `124m` base, **`-0.0355` (`75.5%`)** was matched by continuing the dense model, leaving **`-0.0115` (`24.5%`)** as the pure MoE advantage.
+- **Early spike cause:** Both runs rose to nearly the exact same peak around step 750 (`3.118` dense vs. `3.119` MoE), showing the temporary bump came from resetting AdamW and warming LR back up to `1e-4` rather than the MoE router.
+- **Domain & compute trade-off:** Nearly all of the pure MoE edge landed in natural language (EN `-0.0141`, FR `-0.0137`), while Python essentially tied (`-0.0019`), at a `2.14×` wall-clock speed cost.
+
+![Dense vs MoE Ablation](results/ablation_moe_vs_dense.png)
 
 ### MoE Routing Observations (`E=4, K=2`)
 - **No router collapse:** auxiliary load-balancing loss stayed at `1.019` (ideal floor = `1.0`).
-- **Dip-and-recovery:** validation loss briefly rose from `3.076` (step 0) to `3.119` (step 750) while the new router adapted, passed the dense baseline at step 2,500 (`3.075`), and improved on every eval through step 5,000 (`3.029`).
+- **Dip-and-recovery:** validation loss briefly rose from `3.076` (step 0) to `3.119` (step 750) while AdamW/LR reset and the new router adapted, passed the dense baseline at step 2,500 (`3.075`), and improved on every eval through step 5,000 (`3.029`).
 - **Mild domain specialization:** max per-`(layer, expert)` EN/FR/PY routing gap moved from `12.77%` (random init at step 0) to `4.89%` (step 5,000). Top skewed slots:
   - `L12 E2`: `gap=4.89%` (`en=27.7%`, `fr=24.9%`, `py=22.8%`)
   - `L00 E1`: `gap=4.85%` (`en=15.7%`, `fr=14.3%`, `py=19.1%`)
@@ -50,13 +68,15 @@ Bilingual (EN/FR) decoder-only Transformer trained from scratch on a local works
 - `prepare_data_124m.py` — streams and tokenizes leak-free EN/FR/Python `uint16` shards + balanced bilingual tokenizer
 - `train_givre.py` — core dense model definition (`RMSNorm`, `RoPE`, `SwiGLU`) and TinyStories training (`tiny` / `36m`)
 - `train_givre_124m.py` — disk-streamed `np.memmap` trainer with per-domain eval, atomic checkpointing, and `--bench` mode
+- `train_givre_124m_ctrl.py` — matched dense `124m` continuation control for MoE ablation
 - `train_givre_moe.py` — sparse upcycling (`GivreMoE`), exact step-0 equivalence verification, load-balancing loss, and per-layer domain routing logger
 - `chat_givre.py` — interactive completion tester supporting dense & MoE checkpoints (auto-loads checkpoint tokenizer, adds `--rep-penalty`)
-- `plot_metrics.py` / `plot_124m.py` / `plot_moe.py` — loss curves and MoE routing heatmap generators
+- `plot_metrics.py` / `plot_124m.py` / `plot_moe.py` / `plot_ablation.py` — loss curves, MoE routing heatmap, and dense-vs-MoE ablation plotter
 
 ## Roadmap
 - `v0.1-milestone1` — `tiny` + `36m` 20k overfitting curve
 - `v0.2-36m-500k` — `36m` scaled to 500k TinyStories (`val=1.648`, `ppl=5.20`)
 - `v0.3-124m-base` — dense `123.69M` bilingual EN/FR + Python base model (`val=3.076`, `ppl=21.68`)
 - `v0.4-moe-e4k2` — sparse-upcycled `321.91M` (`189.79M` active) MoE model (`val=3.029`, `ppl=20.68`) with routing heatmap
-- Next candidates: dense continuation ablation, fresh data streaming for longer pretraining, or bilingual instruction fine-tuning (SFT)
+- `v0.5-ablation` — matched dense `124m` continuation control (`val=3.0408` vs. `3.0293`, isolating `24.5%` pure MoE edge)
+- Next: **bilingual instruction tuning (SFT)** (and optionally fresh data streaming for longer pretraining)
