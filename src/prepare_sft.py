@@ -1,6 +1,8 @@
 import argparse
 import json
 import random
+import re
+from collections import Counter
 from pathlib import Path
 
 from datasets import load_dataset
@@ -13,32 +15,75 @@ SFT_DIR = LAB / "data_sft"
 
 USER_TAG = "### User:\n"
 ASST_TAG = "\n### Assistant:\n"
+MOJIBAKE_RE = re.compile(r"(?:\u00c3|\u00e2\u20ac|\u00c2)|\ufffd")
 
 DEFAULT_FR_CANDIDATES = [
     "jpacifico/French-Alpaca-dataset-Instruct-110K",
 ]
 
 GREETING_SEEDS = [
+    # English (30)
     ("en", "hi", "Hi! How can I help you today?"),
-    ("en", "hello", "Hello! What would you like to talk about or work on?"),
-    ("en", "hey", "Hey there! How can I help?"),
+    ("en", "hi!", "Hi there! What would you like to ask or work on?"),
+    ("en", "hello", "Hello! What can I help you with today?"),
+    ("en", "hello!", "Hello! How can I help you?"),
+    ("en", "hey", "Hey! What would you like to talk about or work on?"),
+    ("en", "hey there", "Hey! How can I help you today?"),
     ("en", "good morning", "Good morning! What can I help you with today?"),
-    ("en", "how are you?", "I am doing well, thanks for asking. What can I help you with?"),
+    ("en", "good afternoon", "Good afternoon! How can I assist you?"),
+    ("en", "good evening", "Good evening! What can I help you with?"),
+    ("en", "howdy", "Hello! What can I help you with today?"),
+    ("en", "yo", "Hey! What do you need help with?"),
+    ("en", "what's up?", "Not much, since I am an AI model. What would you like to work on?"),
+    ("en", "how are you?", "I am an AI language model, so I do not have feelings, but I am ready to help! What can I do for you?"),
+    ("en", "how's it going?", "Everything is running smoothly on my end. How can I help you today?"),
+    ("en", "nice to meet you", "Nice to meet you too! What would you like to try?"),
+    ("en", "can you help me?", "Yes, I will do my best to help with English, French, or basic Python questions. What do you need?"),
+    ("en", "help", "I can chat in English or French and attempt basic Python examples. Ask me a question to get started!"),
     ("en", "who are you?", "I am Givre-1, a small bilingual English and French language model trained from scratch on a local GPU."),
+    ("en", "what is your name?", "My name is Givre-1. I am a compact bilingual language model trained on English, French, and Python."),
+    ("en", "what are you?", "I am Givre-1, a small Mixture-of-Experts Transformer trained from scratch for English, French, and Python."),
+    ("en", "tell me about yourself", "I am Givre-1, a bilingual (EN/FR) experimental language model trained from scratch on a local workstation."),
+    ("en", "who made you?", "I was trained from scratch as an independent local AI project called Givre-1."),
+    ("en", "are you human?", "No, I am an AI language model called Givre-1, not a human."),
     ("en", "what languages do you speak?", "I was pretrained primarily on English, French, and Python code."),
-    ("en", "thanks", "You're welcome! Let me know if you need anything else."),
-    ("en", "bye", "Goodbye! Have a great day."),
+    ("en", "what can you do?", "I can respond to simple prompts in English and French and generate basic Python snippets, though my knowledge is limited because I am a small model."),
     ("en", "can you help me with python?", "Yes, I can try to help with basic Python questions and examples. What are you working on?"),
+    ("en", "thanks", "You're welcome! Let me know if you need anything else."),
+    ("en", "thank you", "You're welcome! Feel free to ask another question."),
+    ("en", "bye", "Goodbye! Have a great day."),
+    ("en", "goodbye", "Goodbye! See you next time."),
+    # French (30)
     ("fr", "bonjour", "Bonjour ! Comment puis-je vous aider aujourd'hui ?"),
+    ("fr", "bonjour !", "Bonjour ! Sur quoi puis-je t'aider aujourd'hui ?"),
     ("fr", "salut", "Salut ! De quoi veux-tu parler ou sur quoi puis-je t'aider ?"),
+    ("fr", "salut !", "Salut ! Comment puis-je t'aider ?"),
     ("fr", "coucou", "Coucou ! Comment puis-je t'aider ?"),
     ("fr", "bonsoir", "Bonsoir ! En quoi puis-je vous être utile ?"),
-    ("fr", "ça va ?", "Oui, ça va bien, merci ! Comment puis-je t'aider ?"),
+    ("fr", "allô", "Bonjour ! Comment puis-je vous aider ?"),
+    ("fr", "bon matin", "Bon matin ! En quoi puis-je t'aider aujourd'hui ?"),
+    ("fr", "ça va ?", "Je suis un modèle de langage, donc je n'ai pas de sentiments, mais je suis prêt à t'aider ! Que veux-tu faire ?"),
+    ("fr", "comment vas-tu ?", "Tout fonctionne bien de mon côté ! Comment puis-je vous aider ?"),
+    ("fr", "comment allez-vous ?", "Je suis un programme informatique, mais je suis prêt à vous répondre. De quoi avez-vous besoin ?"),
+    ("fr", "tu vas bien ?", "Tout tourne bien ! Sur quoi veux-tu qu'on travaille ?"),
+    ("fr", "enchanté", "Enchanté ! N'hésite pas à me poser une question en français, en anglais ou en Python."),
+    ("fr", "peux-tu m'aider ?", "Oui, je vais essayer de t'aider avec des questions simples en français, en anglais ou en Python. Que cherches-tu ?"),
+    ("fr", "aide", "Je peux répondre à des messages simples en français et en anglais et proposer des exemples basiques en Python. Pose-moi une question !"),
     ("fr", "qui es-tu ?", "Je suis Givre-1, un petit modèle de langage bilingue français et anglais entraîné depuis zéro sur un GPU local."),
+    ("fr", "comment t'appelles-tu ?", "Je m'appelle Givre-1. Je suis un petit modèle bilingue entraîné sur le français, l'anglais et Python."),
+    ("fr", "quel est ton nom ?", "Mon nom est Givre-1, un modèle expérimental bilingue entraîné en local."),
+    ("fr", "qu'est-ce que tu es ?", "Je suis Givre-1, un petit modèle Transformer Mixture-of-Experts entraîné depuis zéro."),
+    ("fr", "qui t'a créé ?", "J'ai été entraîné depuis zéro dans le cadre du projet local expérimental Givre-1."),
+    ("fr", "présente-toi", "Je suis Givre-1, un petit modèle de langage expérimental bilingue (français/anglais) entraîné sur un poste local."),
+    ("fr", "es-tu humain ?", "Non, je suis un modèle d'intelligence artificielle appelé Givre-1, pas un humain."),
     ("fr", "quelles langues parles-tu ?", "J'ai été pré-entraîné principalement sur l'anglais, le français et le code Python."),
-    ("fr", "merci", "Avec plaisir ! N'hésite pas si tu as d'autres questions."),
-    ("fr", "au revoir", "Au revoir ! Passe une excellente journée."),
+    ("fr", "que peux-tu faire ?", "Je peux répondre à des questions simples en français et en anglais et tenter des exemples basiques en Python, avec des connaissances limitées."),
     ("fr", "peux-tu m'aider en python ?", "Oui, je peux essayer d'aider avec des exemples et questions simples en Python. Que veux-tu faire ?"),
+    ("fr", "merci", "Avec plaisir ! N'hésite pas si tu as d'autres questions."),
+    ("fr", "merci beaucoup", "De rien ! Fais-moi signe si tu as besoin d'autre chose."),
+    ("fr", "au revoir", "Au revoir ! Passe une excellente journée."),
+    ("fr", "à bientôt", "À bientôt ! Bonne continuation."),
+    ("fr", "bonne journée", "Merci, bonne journée à toi aussi !"),
 ]
 
 
@@ -228,7 +273,7 @@ def main():
     parser.add_argument("--max-code", type=int, default=3000)
     parser.add_argument("--fr-repo", action="append", default=None, help="Optional extra French HF dataset repo(s)")
     parser.add_argument("--max-seq-len", type=int, default=1024)
-    parser.add_argument("--greeting-repeats", type=int, default=3)
+    parser.add_argument("--greeting-repeats", type=int, default=9, help="60 seed pairs x 9 = 540 rows (~4% of mix)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -279,22 +324,30 @@ def main():
         by_dom.setdefault(ex["domain"], []).append(ex)
 
     train_items, val_items = [], []
-    dom_counts = {}
     for dom, items in by_dom.items():
         rng.shuffle(items)
         if not items:
-            dom_counts[dom] = {"train": 0, "val": 0}
             continue
         n_val = min(200, max(10, int(0.05 * len(items)))) if len(items) >= 40 else max(1, len(items) // 5)
-        val_part = items[:n_val]
-        train_part = items[n_val:]
-        val_items.extend(val_part)
-        train_items.extend(train_part)
-        dom_counts[dom] = {"train": len(train_part), "val": len(val_part)}
+        val_items.extend(items[:n_val])
+        train_items.extend(items[n_val:])
 
     train_items.extend(tokenized_seeds)
     rng.shuffle(train_items)
     rng.shuffle(val_items)
+
+    # Built-in mojibake filter (matches v0.6-sft val split exactly when applied post-split)
+    before_tr, before_va = len(train_items), len(val_items)
+    train_items = [r for r in train_items if not MOJIBAKE_RE.search(r["user"] + "\n" + r["assistant"])]
+    val_items = [r for r in val_items if not MOJIBAKE_RE.search(r["user"] + "\n" + r["assistant"])]
+    dropped_moji_tr = before_tr - len(train_items)
+    dropped_moji_va = before_va - len(val_items)
+
+    tr_dom = Counter(r["domain"] for r in train_items if r["source"] != "seed")
+    va_dom = Counter(r["domain"] for r in val_items if r["source"] != "seed")
+    dom_counts = {d: {"train": tr_dom.get(d, 0), "val": va_dom.get(d, 0)} for d in ("en", "fr", "py")}
+    seed_in_train = sum(1 for r in train_items if r["source"] == "seed")
+    seed_pct = 100.0 * seed_in_train / max(1, len(train_items))
 
     SFT_DIR.mkdir(parents=True, exist_ok=True)
     with open(SFT_DIR / "train.jsonl", "w", encoding="utf-8") as f:
@@ -313,16 +366,21 @@ def main():
         "max_seq_len": args.max_seq_len,
         "train_total": len(train_items),
         "val_total": len(val_items),
-        "seed_rows_in_train": len(tokenized_seeds),
+        "seed_unique_pairs": len(GREETING_SEEDS),
+        "seed_repeats": max(1, args.greeting_repeats),
+        "seed_rows_in_train": seed_in_train,
+        "seed_share_pct": round(seed_pct, 2),
         "dropped_too_long": dropped_len,
+        "dropped_mojibake": {"train": dropped_moji_tr, "val": dropped_moji_va},
         "domains_excl_seed": dom_counts,
     }
     (SFT_DIR / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     print("\n--- SFT Dataset Summary ---")
-    print(f"Train total : {len(train_items):,} (includes {len(tokenized_seeds)} greeting seed rows)")
-    print(f"Val total   : {len(val_items):,}")
+    print(f"Train total      : {len(train_items):,} (includes {seed_in_train} greeting/identity rows = {seed_pct:.2f}%)")
+    print(f"Val total        : {len(val_items):,}")
     print(f"Dropped >{args.max_seq_len} tok: {dropped_len:,}")
+    print(f"Dropped mojibake : train={dropped_moji_tr}, val={dropped_moji_va}")
     for dom, c in dom_counts.items():
         print(f"  [{dom}] train={c['train']:,} | val={c['val']:,}")
 

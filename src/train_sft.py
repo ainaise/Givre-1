@@ -117,6 +117,7 @@ def main():
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--run-tag", type=str, default="", help="Optional suffix so prior SFT checkpoints are kept")
     args = parser.parse_args()
 
     meta_path = SFT_DIR / "meta.json"
@@ -158,15 +159,20 @@ def main():
 
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    best_ckpt_path = CKPT_DIR / f"givre_sft_{arch_tag}_best.pt"
-    last_ckpt_path = CKPT_DIR / f"givre_sft_{arch_tag}.pt"
-    metrics_path = RUN_DIR / f"metrics_sft_{arch_tag}.jsonl"
+    suffix = f"_{args.run_tag}" if args.run_tag else ""
+    best_ckpt_path = CKPT_DIR / f"givre_sft_{arch_tag}{suffix}_best.pt"
+    last_ckpt_path = CKPT_DIR / f"givre_sft_{arch_tag}{suffix}.pt"
+    metrics_path = RUN_DIR / f"metrics_sft_{arch_tag}{suffix}.jsonl"
 
     rng = random.Random(args.seed)
     steps_per_epoch = math.ceil(math.ceil(len(train_items) / args.batch_size) / args.grad_accum)
     max_steps = args.epochs * steps_per_epoch
 
-    print(f"Givre-1 SFT ({arch_tag}) | Base: {base_path.name} (pretrain val={base_val:.3f})" if isinstance(base_val, (int, float)) else f"Givre-1 SFT ({arch_tag}) | Base: {base_path.name}")
+    print(
+        f"Givre-1 SFT ({arch_tag}{suffix}) | Base: {base_path.name} (pretrain val={base_val:.3f})"
+        if isinstance(base_val, (int, float))
+        else f"Givre-1 SFT ({arch_tag}{suffix}) | Base: {base_path.name}"
+    )
     print(f"Device: {device} | bf16: {use_bf16} | Tokenizer: {tok_name}")
     print(f"Examples: train={len(train_items):,}, val={len(val_items):,} | Epochs: {args.epochs} (~{max_steps} steps)")
     print(f"bs={args.batch_size} x grad_accum={args.grad_accum} | lr={args.lr:.1e} | wd={args.weight_decay}")
@@ -180,7 +186,7 @@ def main():
             "step": step_num,
             "val_loss": val_ce,
             "val_domains": dom_ce,
-            "mode": f"sft_{arch_tag}",
+            "mode": f"sft_{arch_tag}{suffix}",
             "cfg": cfg,
             "tokenizer": tok_name,
             "chat_template": "user_assistant_v1",

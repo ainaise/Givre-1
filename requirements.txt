@@ -1,0 +1,8 @@
+# Install PyTorch first for your GPU backend (ROCm, CUDA, or CPU).
+# Verified local setup: PyTorch 2.15.0+rocm10.2.0 on Windows (RX 9070 XT 16 GB).
+# torch
+
+tokenizers<1.0
+datasets
+numpy
+matplotlib
